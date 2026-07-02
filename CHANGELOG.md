@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.2
+
+- 增加酷狗音乐登录态、歌单、封面与歌词接入。
+- 增加酷狗播放链路对用户自有账号权益的支持。
+- 修复快捷歌单、每日推荐等入口中酷狗歌单封面缺失或回退为默认封面的问题。
+- 将发布与更新配置切换到 `hyz061227-web/Mineradio-Kugou`。
+
 ## v1.1.1
 
 - P0 installer safety fix: installation now defaults to the first available non-C drive from `D:\Mineradio` through `Z:\Mineradio`; it falls back to `C:\Mineradio` only when no D-Z drive exists.
