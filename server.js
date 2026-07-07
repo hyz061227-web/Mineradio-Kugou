@@ -190,8 +190,10 @@ function saveQQCookie(c) {
 let kugouCookie = '';
 try { if (fs.existsSync(KUGOU_COOKIE_FILE)) kugouCookie = fs.readFileSync(KUGOU_COOKIE_FILE, 'utf8').trim(); }
 catch (e) { kugouCookie = ''; }
+let kugouLikedCache = { at: 0, listid: '', hashes: new Set(), tracks: [] };
 function saveKugouCookie(c) {
   kugouCookie = normalizeCookieHeader(c) || rawCookieFallback(c);
+  kugouLikedCache = { at: 0, listid: '', hashes: new Set(), tracks: [] };
   try { fs.writeFileSync(KUGOU_COOKIE_FILE, kugouCookie); } catch (e) {}
 }
 
@@ -3407,6 +3409,131 @@ async function handleKugouPlaylistTracks(id) {
   };
 }
 
+async function findKugouLikedPlaylist() {
+  const data = await handleKugouUserPlaylists();
+  const lists = Array.isArray(data.playlists) ? data.playlists : [];
+  return lists.find(pl => /我喜欢|喜欢|红心|liked/i.test(String(pl.name || '')))
+    || lists.find(pl => String(pl.listid || pl.id || '') === '2')
+    || null;
+}
+
+async function getKugouLikedTracks(force) {
+  const now = Date.now();
+  if (!force && kugouLikedCache.at && now - kugouLikedCache.at < 45000 && kugouLikedCache.hashes instanceof Set) {
+    return kugouLikedCache;
+  }
+  const liked = await findKugouLikedPlaylist();
+  if (!liked || !(liked.listid || liked.id)) {
+    kugouLikedCache = { at: now, listid: '', hashes: new Set(), tracks: [] };
+    return kugouLikedCache;
+  }
+  const detail = await handleKugouPlaylistTracks(liked.listid || liked.id);
+  const tracks = Array.isArray(detail.tracks) ? detail.tracks : [];
+  const hashes = new Set();
+  tracks.forEach(song => {
+    [song.hash, song.id, song.sqHash, song.hqHash].forEach(value => {
+      if (value) hashes.add(String(value).toUpperCase());
+    });
+  });
+  kugouLikedCache = { at: now, listid: String(liked.listid || liked.id), playlist: liked, hashes, tracks };
+  return kugouLikedCache;
+}
+
+function normalizeKugouSongPayload(input) {
+  input = input || {};
+  const hash = String(input.hash || input.id || input.filehash || '').trim().toUpperCase();
+  const name = String(input.name || input.songname || input.filename || '').trim();
+  const artist = String(input.artist || input.singer || input.singername || '').trim();
+  const filename = String(input.filename || (artist && name ? `${artist} - ${name}` : (name || hash))).trim();
+  const albumId = String(input.albumId || input.album_id || input.albumid || '').trim();
+  const audioId = String(input.audioId || input.audio_id || input.albumAudioId || input.album_audio_id || '').replace(/\D/g, '');
+  return {
+    hash,
+    filehash: hash,
+    FileHash: hash,
+    filename,
+    name,
+    songname: name,
+    singername: artist,
+    singer: artist,
+    album_id: albumId,
+    albumid: albumId,
+    album_audio_id: audioId ? Number(audioId) : 0,
+    audio_id: audioId ? Number(audioId) : 0,
+  };
+}
+
+function kugouMutationSucceeded(body) {
+  const status = Number(body && (body.status != null ? body.status : body.code));
+  const errorCode = Number(body && (body.error_code != null ? body.error_code : body.errcode));
+  return status === 1 || status === 200 || errorCode === 0 || errorCode === 200 || body && body.success === true;
+}
+
+function kugouMutationError(body) {
+  return String(body && (body.error || body.errmsg || body.message || body.msg || body.error_code || body.errcode || body.status) || 'KUGOU_LIKE_FAILED');
+}
+
+async function mutateKugouLikedSong(nextLike, song) {
+  const info = getKugouLoginInfo();
+  if (!info.loggedIn) return { loggedIn: false, provider: 'kugou', success: false, error: 'LOGIN_REQUIRED' };
+  const cookieObj = kugouCookieObject();
+  const liked = await getKugouLikedTracks(true);
+  const listid = liked.listid || '2';
+  const userid = String(info.userId || kugouUserid(cookieObj) || '');
+  const token = kugouToken(cookieObj);
+  const clean = normalizeKugouSongPayload(song);
+  if (!clean.hash) return { loggedIn: true, provider: 'kugou', success: false, error: 'MISSING_HASH' };
+  const globalCollectionId = liked.playlist && liked.playlist.globalCollectionId || `collection_3_${userid}_${listid}_0`;
+  const base = { userid, token, listid, list_create_listid: listid, list_create_userid: userid, global_collection_id: globalCollectionId };
+  const addBodies = [
+    { ...base, files: [clean] },
+    { ...base, info: [clean] },
+    { ...base, songs: [clean] },
+    { ...base, add_files: [clean] },
+    { ...base, filelist: [clean] },
+    { ...base, file: clean },
+  ];
+  const delBodies = [
+    { ...base, files: [clean] },
+    { ...base, info: [clean] },
+    { ...base, songs: [clean] },
+    { ...base, del_files: [clean] },
+    { ...base, filelist: [clean] },
+    { ...base, hash: clean.hash, filehash: clean.hash },
+  ];
+  const endpoints = nextLike
+    ? ['/v4/add_list_file', '/v3/add_list_file', '/v5/add_list_file', '/v2/add_list_file']
+    : ['/v4/del_list_file', '/v3/del_list_file', '/v5/del_list_file', '/v2/del_list_file', '/v4/delete_list_file', '/v3/delete_list_file'];
+  const bodies = nextLike ? addBodies : delBodies;
+  const attempts = [];
+  for (const endpoint of endpoints) {
+    for (const data of bodies) {
+      try {
+        const body = await kugouRequest({
+          url: endpoint,
+          method: 'POST',
+          data,
+          headers: { 'x-router': 'cloudlist.service.kugou.com', 'Content-Type': 'application/json' },
+          cookie: cookieObj,
+        });
+        attempts.push({ endpoint, status: body && body.status, error_code: body && body.error_code, message: body && (body.message || body.msg || body.error) });
+        if (kugouMutationSucceeded(body)) {
+          kugouLikedCache = { at: 0, listid: '', hashes: new Set(), tracks: [] };
+          return { loggedIn: true, provider: 'kugou', success: true, liked: !!nextLike, listid, body, attempts };
+        }
+      } catch (e) {
+        attempts.push({ endpoint, error: e.message });
+      }
+    }
+  }
+  const verified = await getKugouLikedTracks(true);
+  const actuallyLiked = verified.hashes.has(clean.hash);
+  if (actuallyLiked === !!nextLike) {
+    return { loggedIn: true, provider: 'kugou', success: true, liked: actuallyLiked, listid, verified: true, attempts };
+  }
+  return { loggedIn: true, provider: 'kugou', success: false, liked: actuallyLiked, listid, error: kugouMutationError(attempts.find(a => a.error_code || a.status) || {}), attempts };
+}
+
 async function kugouLyricSearchOnce(targetUrl) {
   try {
     const text = await requestText(targetUrl.toString(), { headers: { 'User-Agent': KUGOU_ANDROID_UA, Referer: 'https://www.kugou.com/' } });
@@ -4251,6 +4378,42 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       console.error('[KugouPlaylistTracks]', err);
       sendJSON(res, { provider: 'kugou', error: err.message, tracks: [] }, 500);
+    }
+    return;
+  }
+
+  if (pn === '/api/kugou/song/like/check') {
+    try {
+      const info = getKugouLoginInfo();
+      if (!info.loggedIn) { sendJSON(res, { provider: 'kugou', loggedIn: false, liked: {}, ids: [] }); return; }
+      const ids = String(url.searchParams.get('ids') || url.searchParams.get('id') || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+      if (!ids.length) { sendJSON(res, { provider: 'kugou', error: 'Missing song hash', liked: {}, ids: [] }, 400); return; }
+      const cache = await getKugouLikedTracks(false);
+      const liked = {};
+      ids.forEach(id => { liked[id] = cache.hashes.has(String(id).toUpperCase()); });
+      sendJSON(res, { provider: 'kugou', loggedIn: true, ids, liked, listid: cache.listid });
+    } catch (err) {
+      console.error('[KugouLikeCheck]', err);
+      sendJSON(res, { provider: 'kugou', error: err.message, liked: {} }, 500);
+    }
+    return;
+  }
+
+  if (pn === '/api/kugou/song/like') {
+    try {
+      const body = req.method === 'POST' ? await readRequestBody(req) : {};
+      const id = body.id || body.hash || url.searchParams.get('id') || url.searchParams.get('hash');
+      const nextLike = String(body.like != null ? body.like : (url.searchParams.get('like') || 'true')) !== 'false';
+      const song = { ...body, id, hash: body.hash || id };
+      if (!id) { sendJSON(res, { provider: 'kugou', error: 'Missing song hash' }, 400); return; }
+      const data = await mutateKugouLikedSong(nextLike, song);
+      sendJSON(res, data, data && data.success ? 200 : (data && data.loggedIn === false ? 401 : 409));
+    } catch (err) {
+      console.error('[KugouLike]', err);
+      sendJSON(res, { provider: 'kugou', error: err.message, success: false }, 500);
     }
     return;
   }

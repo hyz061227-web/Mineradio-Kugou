@@ -16969,8 +16969,19 @@ function isCloudSong(song) {
   if (song.type === 'local' || song.type === 'podcast' || song.source === 'podcast') return false;
   return !song.provider || song.provider === 'netease' || song.source === 'netease' || song.type === 'song';
 }
+function isKugouSong(song) {
+  return !!(song && (song.provider === 'kugou' || song.source === 'kugou' || song.type === 'kugou') && (song.hash || song.id));
+}
+function isLikeableSong(song) {
+  return isCloudSong(song) || isKugouSong(song);
+}
+function likeSongKey(song) {
+  if (!song) return '';
+  var provider = songProviderKey(song);
+  return provider + ':' + String(song.hash || song.id || song.mid || song.name || '');
+}
 function isSongLiked(song) {
-  return !!(song && song.id && likedSongMap[String(song.id)]);
+  return !!(song && likeSongKey(song) && likedSongMap[likeSongKey(song)]);
 }
 function ensureLoggedInForAction() {
   if (loginStatus.loggedIn) return true;
@@ -16978,10 +16989,16 @@ function ensureLoggedInForAction() {
   showLoginModal();
   return false;
 }
+function ensureKugouLoggedInForAction() {
+  if (kugouLoginStatus.loggedIn) return true;
+  showToast('登录酷狗后可同步酷狗红心');
+  showLoginModal({ provider: 'kugou' });
+  return false;
+}
 function updateLikeButtons(song) {
   song = song || currentCoverSong();
   var liked = isSongLiked(song);
-  var busy = !!(song && song.id && likeBusyMap[String(song.id)]);
+  var busy = !!(song && likeSongKey(song) && likeBusyMap[likeSongKey(song)]);
   var btn = document.getElementById('heart-btn');
   if (btn) {
     btn.classList.toggle('liked', liked);
@@ -17011,20 +17028,41 @@ function songActionHtml(kind, source, index, song) {
   return '<button class="song-action-btn" title="收藏到歌单" onclick="event.stopPropagation();collect' + source + '(' + index + ')">' + playlistPlusIconSvg() + '</button>';
 }
 function syncLikeStatusForSongs(songs) {
-  if (!loginStatus.loggedIn || !songs || !songs.length) return;
-  var ids = songs.filter(isCloudSong).map(function(s){ return String(s.id); });
-  if (!ids.length) return;
+  if (!songs || !songs.length) return;
   var token = ++likeStatusToken;
-  apiJson('/api/song/like/check?ids=' + encodeURIComponent(ids.join(','))).then(function(r){
-    if (token < likeStatusToken - 3 || !r || !r.liked) return;
-    Object.keys(r.liked).forEach(function(id){ likedSongMap[String(id)] = !!r.liked[id]; });
+  var neteaseSongs = loginStatus.loggedIn ? songs.filter(isCloudSong) : [];
+  var kugouSongs = kugouLoginStatus.loggedIn ? songs.filter(isKugouSong) : [];
+  var jobs = [];
+  var neteaseIds = neteaseSongs.map(function(s){ return String(s.id); }).filter(Boolean);
+  if (neteaseIds.length) {
+    jobs.push(apiJson('/api/song/like/check?ids=' + encodeURIComponent(neteaseIds.join(','))).then(function(r){
+      if (!r || !r.liked) return;
+      neteaseSongs.forEach(function(song){
+        var id = String(song.id);
+        likedSongMap[likeSongKey(song)] = !!r.liked[id];
+      });
+    }));
+  }
+  var kugouIds = kugouSongs.map(function(s){ return String(s.hash || s.id); }).filter(Boolean);
+  if (kugouIds.length) {
+    jobs.push(apiJson('/api/kugou/song/like/check?ids=' + encodeURIComponent(kugouIds.join(','))).then(function(r){
+      if (!r || !r.liked) return;
+      kugouSongs.forEach(function(song){
+        var id = String(song.hash || song.id);
+        likedSongMap[likeSongKey(song)] = !!r.liked[id];
+      });
+    }));
+  }
+  if (!jobs.length) return;
+  Promise.allSettled(jobs).then(function(){
+    if (token < likeStatusToken - 3) return;
     safeRenderQueuePanel('like-status-sync', { scrollCurrent: miniQueueOpen });
     if ($results && $results.classList.contains('show')) refreshSearchResultActionStates();
     updateLikeButtons();
   }).catch(function(err){ console.warn('like check failed:', err); });
 }
 function syncLikeStatusForSong(song) {
-  if (!isCloudSong(song)) { updateLikeButtons(song); return; }
+  if (!isLikeableSong(song)) { updateLikeButtons(song); return; }
   syncLikeStatusForSongs([song]);
 }
 function isLikedPlaylistContext(id, title, meta) {
@@ -17039,7 +17077,7 @@ function isLikedPlaylistContext(id, title, meta) {
 }
 function markSongsLiked(songs, liked) {
   (songs || []).forEach(function(song){
-    if (isCloudSong(song)) likedSongMap[String(song.id)] = !!liked;
+    if (isLikeableSong(song)) likedSongMap[likeSongKey(song)] = !!liked;
   });
 }
 function refreshSearchResultActionStates() {
@@ -17053,29 +17091,47 @@ function refreshSearchResultActionStates() {
   });
 }
 async function toggleLikeSong(song) {
-  if (!isCloudSong(song)) {
-    showToast(songProviderKey(song) === 'qq' ? 'QQ 音乐红心同步待登录接口接入' : (songProviderKey(song) === 'kugou' ? '酷狗红心同步待接入' : '本地文件暂不支持红心同步'));
+  var provider = songProviderKey(song);
+  if (!isLikeableSong(song)) {
+    showToast(provider === 'qq' ? 'QQ 音乐红心同步待接入' : '本地文件暂不支持红心同步');
     return;
   }
-  if (!ensureLoggedInForAction()) return;
-  var id = String(song.id);
-  if (likeBusyMap[id]) return;
-  var next = !likedSongMap[id];
-  likeBusyMap[id] = true;
-  likedSongMap[id] = next;
+  if (provider === 'kugou') {
+    if (!ensureKugouLoggedInForAction()) return;
+  } else if (!ensureLoggedInForAction()) return;
+  var key = likeSongKey(song);
+  if (likeBusyMap[key]) return;
+  var next = !likedSongMap[key];
+  likeBusyMap[key] = true;
+  likedSongMap[key] = next;
   updateLikeButtons(song);
   safeRenderQueuePanel('like-toggle-optimistic', { scrollCurrent: miniQueueOpen });
   refreshSearchResultActionStates();
   try {
-    var r = await apiJson('/api/song/like?id=' + encodeURIComponent(id) + '&like=' + encodeURIComponent(String(next)));
+    var r = provider === 'kugou'
+      ? await apiJson('/api/kugou/song/like', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: song.hash || song.id,
+            hash: song.hash || song.id,
+            name: song.name || '',
+            artist: song.artist || '',
+            albumId: song.albumId || '',
+            audioId: song.audioId || song.albumAudioId || '',
+            like: next
+          })
+        })
+      : await apiJson('/api/song/like?id=' + encodeURIComponent(song.id) + '&like=' + encodeURIComponent(String(next)));
     if (r && r.error) throw new Error(r.error);
-    likedSongMap[id] = next;
-    showToast(next ? '已加入红心喜欢' : '已取消红心');
+    if (r && r.success === false) throw new Error(r.error || '红心操作失败');
+    likedSongMap[key] = next;
+    showToast(provider === 'kugou' ? (next ? '已加入酷狗我喜欢' : '已从酷狗我喜欢移除') : (next ? '已加入红心喜欢' : '已取消红心'));
   } catch (err) {
-    likedSongMap[id] = !next;
-    showToast('红心操作失败');
+    likedSongMap[key] = !next;
+    showToast(err && err.message ? ('红心操作失败: ' + err.message) : '红心操作失败');
   } finally {
-    delete likeBusyMap[id];
+    delete likeBusyMap[key];
     updateLikeButtons(song);
     safeRenderQueuePanel('like-toggle-final', { scrollCurrent: miniQueueOpen });
     refreshSearchResultActionStates();
@@ -20175,8 +20231,10 @@ async function loadPlaylistIntoQueueById(id, autoplay, title) {
     else if (qqPlaylistId) fillPlaylistCoverFromTracks('qq', qqPlaylistId, playQueue);
     else if (kugouPlaylistId) fillPlaylistCoverFromTracks('kugou', kugouPlaylistId, playQueue);
     else fillPlaylistCoverFromTracks('netease', id, playQueue);
+    if (kugouPlaylistId && isLikedPlaylistContext(kugouPlaylistId, title, r.playlist)) markSongsLiked(playQueue, true);
     if (!mrPlaylistId && !qqPlaylistId && !kugouPlaylistId && isLikedPlaylistContext(id, title, r.playlist)) markSongsLiked(playQueue, true);
     if (!mrPlaylistId && !qqPlaylistId && !kugouPlaylistId) syncLikeStatusForSongs(playQueue);
+    if (kugouPlaylistId && !isLikedPlaylistContext(kugouPlaylistId, title, r.playlist)) syncLikeStatusForSongs(playQueue);
     currentIdx = 0;
     safeRenderQueuePanel('playlist-load');
     safeSwitchPlaylistTab('queue', 'playlist-load');
